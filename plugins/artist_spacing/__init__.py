@@ -11,7 +11,9 @@ This plugin mirrors the AudioMuse-AI API under /plugins/artist_spacing/api/...
 Every call is handed to the real endpoint untouched. For the endpoints that
 answer with a list of similar tracks, the list is reordered on the way back so
 that two songs of the same artist are separated by at least N songs of other
-artists (N = 3 by default, the seed song counts). Nothing is added or removed.
+artists (N = 3 by default), and two takes of the same song (a cover, a live
+version, a demo, a remix) by at least M songs (M = 10 by default). The seed
+song counts for both. Nothing is added or removed.
 
 Point the Navidrome plugin (or any other client) at
     http://<audiomuse-host>:8000/plugins/artist_spacing
@@ -23,6 +25,8 @@ and keep the same API token.
 import html
 import json
 import logging
+import re
+import unicodedata
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
@@ -34,6 +38,8 @@ from plugin.api import get_setting, manage_plugins_url, render_page, set_setting
 PLUGIN_ID = "artist_spacing"
 DEFAULT_GAP = 3
 MAX_GAP = 20
+DEFAULT_SONG_GAP = 10
+MAX_SONG_GAP = 50
 CORE_TIMEOUT = 280
 
 logger = logging.getLogger(__name__)
@@ -58,70 +64,111 @@ _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="artist-spacing")
 # The reordering itself (pure functions, no Flask)
 # --------------------------------------------------------------------------
 
+# Words that join a main artist to guests: "Roxette & Per Gessle",
+# "X feat. Y", "Ana Belen y Victor Manuel". Only the part before the first one
+# is kept, so a collaboration counts as its main artist.
+_ARTIST_JOINERS = re.compile(
+    r"\s+(?:&|\+|/|x|vs\.?|feat\.?|ft\.?|featuring|with|and|con|y)\s+|\s*[,;]\s*",
+    re.IGNORECASE,
+)
+# "(Live)", "[Remastered 2011]", "{Demo}" and similar.
+_BRACKETS = re.compile(r"[\(\[\{][^\)\]\}]*[\)\]\}]")
+# "Song - Live at ...", "Song - 2011 Remaster".
+_TITLE_SUFFIX = re.compile(r"\s+[-\u2013\u2014]\s+.*$")
+_TITLE_FEAT = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\s+.*$", re.IGNORECASE)
+_NON_WORD = re.compile(r"[\W_]+", re.UNICODE)
+
+
+def _fold(text):
+    """Lower case, no accents, single spaces."""
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return " ".join(text.split()).casefold()
+
+
 def artist_key(track):
-    """Comparison key for a track's artist, or None when it has none."""
+    """Main artist of a track, or None when it has none."""
     if not isinstance(track, dict):
         return None
     author = track.get("author")
     if not isinstance(author, str):
         return None
-    author = " ".join(author.split()).casefold()
-    return author or None
+    author = _fold(author)
+    main = _ARTIST_JOINERS.split(author, maxsplit=1)[0].strip()
+    return main or author or None
 
 
-def _fits(out, index, key, gap, seed_key):
-    """Can a track of artist `key` be inserted at `index` of `out`?"""
-    if seed_key == key and index < gap:
-        return False
-    lo = max(0, index - gap)
-    hi = min(len(out), index + gap)
-    return all(artist_key(out[i]) != key for i in range(lo, hi))
+def song_key(track):
+    """The bare song title, so covers, live takes, demos and remixes match."""
+    if not isinstance(track, dict):
+        return None
+    title = track.get("title")
+    if not isinstance(title, str):
+        return None
+    title = _BRACKETS.sub(" ", title)
+    title = _TITLE_SUFFIX.sub("", title)
+    title = _TITLE_FEAT.sub("", title)
+    title = _NON_WORD.sub(" ", _fold(title)).strip()
+    return title or None
 
 
-def space_artists(tracks, gap=DEFAULT_GAP, seed_artist=None):
-    """Reorder `tracks` so the same artist is at least `gap` songs apart.
+def _rules(gap, song_gap):
+    return [(key, n) for key, n in ((artist_key, gap), (song_key, song_gap)) if n > 0]
+
+
+def _seed_keys(rules, seed):
+    return [key(seed) if seed else None for key, _ in rules]
+
+
+def _fits(out, index, track, rules, seed_keys):
+    """Can `track` be inserted at `index` of `out` without breaking a rule?"""
+    for (key, gap), seed_key in zip(rules, seed_keys):
+        value = key(track)
+        if value is None:
+            continue
+        if seed_key == value and index < gap:
+            return False
+        lo = max(0, index - gap)
+        hi = min(len(out), index + gap)
+        if any(key(out[i]) == value for i in range(lo, hi)):
+            return False
+    return True
+
+
+def space_tracks(tracks, gap=DEFAULT_GAP, song_gap=DEFAULT_SONG_GAP, seed=None):
+    """Reorder `tracks` so the same artist is at least `gap` songs apart and
+    the same song (cover, live take, remix...) at least `song_gap` apart.
 
     The incoming order (most similar first) is kept as far as possible: each
-    slot takes the first remaining track whose artist has not played in the
-    last `gap` slots. Tracks that do not fit anywhere at the end are slotted
-    back into the latest earlier position that respects the rule. If the list
-    simply lacks the variety to honour it, the leftovers go last, as far from
-    their own artist as they can be. Tracks without an artist are never moved
-    out of the way and never block anything. The seed song is treated as
-    having just played, so its artist cannot open the list.
+    slot takes the first remaining track that breaks no rule. Tracks that do
+    not fit anywhere at the end are slotted back into the latest earlier
+    position that respects the rules. If the list simply lacks the variety,
+    the leftovers go last. Tracks without an artist or title are never moved
+    out of the way by that rule and never block anything. `seed` (a dict with
+    author and title) counts as the song that has just played.
     """
     tracks = list(tracks)
-    if gap <= 0 or len(tracks) < 2:
+    rules = _rules(gap, song_gap)
+    if not rules or len(tracks) < 1:
         return tracks
-
-    seed_key = None
-    if seed_artist:
-        seed_key = artist_key({"author": seed_artist})
-
-    recent = deque(maxlen=gap)
-    if seed_key:
-        recent.append(seed_key)
+    seed_keys = _seed_keys(rules, seed)
 
     pending = tracks
     out = []
     while pending:
         pick = None
         for i, track in enumerate(pending):
-            key = artist_key(track)
-            if key is None or key not in recent:
+            if _fits(out, len(out), track, rules, seed_keys):
                 pick = i
                 break
         if pick is None:
             break
-        track = pending.pop(pick)
-        out.append(track)
-        recent.append(artist_key(track))
+        out.append(pending.pop(pick))
 
     for track in pending:
-        key = artist_key(track)
         spot = None
         for index in range(len(out), -1, -1):
-            if _fits(out, index, key, gap, seed_key):
+            if _fits(out, index, track, rules, seed_keys):
                 spot = index
                 break
         if spot is None:
@@ -131,18 +178,28 @@ def space_artists(tracks, gap=DEFAULT_GAP, seed_artist=None):
     return out
 
 
-def count_violations(tracks, gap=DEFAULT_GAP, seed_artist=None):
-    """How many tracks sit closer than `gap` songs to one of the same artist."""
-    recent = deque(maxlen=max(gap, 1))
-    if seed_artist:
-        recent.append(artist_key({"author": seed_artist}))
+def count_violations(tracks, gap=DEFAULT_GAP, song_gap=DEFAULT_SONG_GAP, seed=None):
+    """How many tracks sit too close to the same artist or the same song."""
+    rules = _rules(gap, song_gap)
+    seed_keys = _seed_keys(rules, seed)
     bad = 0
-    for track in tracks:
-        key = artist_key(track)
-        if gap > 0 and key is not None and key in recent:
-            bad += 1
-        recent.append(key)
+    for i, track in enumerate(tracks):
+        for (key, n), seed_key in zip(rules, seed_keys):
+            value = key(track)
+            if value is None:
+                continue
+            if (seed_key == value and i < n) or any(
+                key(tracks[j]) == value for j in range(max(0, i - n), i)
+            ):
+                bad += 1
+                break
     return bad
+
+
+# Kept for anyone importing the 0.1 name.
+def space_artists(tracks, gap=DEFAULT_GAP, seed_artist=None):
+    seed = {"author": seed_artist} if seed_artist else None
+    return space_tracks(tracks, gap, 0, seed)
 
 
 # --------------------------------------------------------------------------
@@ -185,8 +242,8 @@ def _seed_id(rest, payload):
     return None
 
 
-def _seed_artist(rest, payload):
-    """Artist of the seed song, or None when it cannot be worked out."""
+def _seed_info(rest, payload):
+    """Author and title of the seed song, or None when unknown."""
     raw = _seed_id(rest, payload)
     if not raw:
         return None
@@ -198,47 +255,49 @@ def _seed_artist(rest, payload):
             raw, payload if isinstance(payload, dict) else None
         )
         for row in get_score_data_by_ids([canonical]) or []:
-            author = row["author"]
-            if author:
-                return author
+            return {"author": row["author"], "title": row["title"]}
     except Exception:
-        logger.debug("artist_spacing: seed artist lookup failed", exc_info=True)
+        logger.debug("artist_spacing: seed lookup failed", exc_info=True)
     return None
 
 
-def _gap():
+def _setting(name, default, top):
     try:
-        return max(0, min(MAX_GAP, int(get_setting("gap", DEFAULT_GAP))))
+        return max(0, min(top, int(get_setting(name, default))))
     except (TypeError, ValueError):
-        return DEFAULT_GAP
+        return default
 
 
-def _respace(rest, raw_body, payload, gap):
+def _gap():
+    return _setting("gap", DEFAULT_GAP, MAX_GAP)
+
+
+def _song_gap():
+    return _setting("song_gap", DEFAULT_SONG_GAP, MAX_SONG_GAP)
+
+
+def _respace(rest, raw_body, payload, gap, song_gap):
     """Return the reordered JSON body, or None to pass the original through."""
     data = json.loads(raw_body)
     list_key = TRACK_ENDPOINTS[rest]
     rows = data if list_key is None else (data.get(list_key) if isinstance(data, dict) else None)
-    if not isinstance(rows, list) or len(rows) < 2:
+    if not isinstance(rows, list) or len(rows) < 1:
         return None
     if not all(isinstance(row, dict) for row in rows):
         return None
 
     seeds = [row for row in rows if row.get("is_seed")]
     others = [row for row in rows if not row.get("is_seed")]
-    seed_artist = None
-    for row in seeds:
-        seed_artist = row.get("author") or seed_artist
-    if not seed_artist:
-        seed_artist = _seed_artist(rest, payload)
+    seed = seeds[-1] if seeds else _seed_info(rest, payload)
 
-    before = count_violations(others, gap, seed_artist)
+    before = count_violations(others, gap, song_gap, seed)
     if before == 0:
         return None
-    spaced = seeds + space_artists(others, gap, seed_artist)
-    after = count_violations(spaced[len(seeds):], gap, seed_artist)
+    spaced = seeds + space_tracks(others, gap, song_gap, seed)
+    after = count_violations(spaced[len(seeds):], gap, song_gap, seed)
     logger.info(
-        "artist_spacing: %s - %d tracks, gap %d, seed artist %s, clashes %d -> %d",
-        rest, len(others), gap, "known" if seed_artist else "unknown", before, after,
+        "artist_spacing: %s - %d tracks, artist gap %d, song gap %d, seed %s, clashes %d -> %d",
+        rest, len(others), gap, song_gap, "known" if seed else "unknown", before, after,
     )
 
     if list_key is None:
@@ -265,11 +324,11 @@ def mirror(rest):
     )
     status, raw_body, content_type = future.result(timeout=CORE_TIMEOUT)
 
-    gap = _gap()
-    if status == 200 and gap > 0 and rest.strip("/") in TRACK_ENDPOINTS:
+    gap, song_gap = _gap(), _song_gap()
+    if status == 200 and (gap or song_gap) and rest.strip("/") in TRACK_ENDPOINTS:
         try:
             payload = json.loads(body) if body else None
-            spaced = _respace(rest.strip("/"), raw_body, payload, gap)
+            spaced = _respace(rest.strip("/"), raw_body, payload, gap, song_gap)
             if spaced is not None:
                 raw_body = spaced
         except Exception:
@@ -286,11 +345,12 @@ def mirror(rest):
 @bp.route("/settings", methods=["GET", "POST"])
 def settings():
     if request.method == "POST":
-        try:
-            gap = max(0, min(MAX_GAP, int(request.form.get("gap", DEFAULT_GAP))))
-        except (TypeError, ValueError):
-            gap = DEFAULT_GAP
-        set_setting("gap", gap)
+        for name, default, top in (("gap", DEFAULT_GAP, MAX_GAP), ("song_gap", DEFAULT_SONG_GAP, MAX_SONG_GAP)):
+            try:
+                value = max(0, min(top, int(request.form.get(name, default))))
+            except (TypeError, ValueError):
+                value = default
+            set_setting(name, value)
         return redirect(manage_plugins_url())
 
     base = request.host_url.rstrip("/") + request.script_root + "/plugins/" + PLUGIN_ID
@@ -298,9 +358,14 @@ def settings():
         '<form method="post">'
         "<p><label>Songs of other artists between two songs of the same artist "
         f'<input type="number" name="gap" min="0" max="{MAX_GAP}" value="{_gap()}" '
-        'style="width:5em"></label> (0 turns the reordering off)</p>'
+        'style="width:5em"></label> (0 turns it off)</p>'
+        "<p><label>Other songs between two takes of the same song (covers, live, demos, remixes) "
+        f'<input type="number" name="song_gap" min="0" max="{MAX_SONG_GAP}" value="{_song_gap()}" '
+        'style="width:5em"></label> (0 turns it off)</p>'
         '<button type="submit">Save</button>'
         "</form>"
+        "<p>Collaborations count as their main artist (&quot;Roxette &amp; Per Gessle&quot; is Roxette). "
+        "Songs are matched by their bare title, without anything in brackets or after a dash.</p>"
         "<p>To use it, set the AudioMuse-AI API URL of your client "
         "(for example the Navidrome plugin) to the address AudioMuse-AI is "
         f"reached at, followed by <code>/plugins/{PLUGIN_ID}</code>. From this "

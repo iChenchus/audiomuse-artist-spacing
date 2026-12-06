@@ -9,9 +9,11 @@ songs closest to the seed are usually by the seed's own artist, so a mix tends
 to open with the same band several times in a row.
 
 With this plugin, two songs of the same artist are separated by at least 3
-songs of other artists. The seed song counts, so its artist cannot come back
-before the fourth slot. The number is configurable. The list keeps the same
-songs and, as far as the rule allows, the same order.
+songs of other artists, and two takes of the same song (a cover, a live
+version, a demo, a remix) by at least 10 songs. The seed song counts for
+both, so a cover of the seed cannot show up in the next 10 slots. Both
+numbers are configurable. The list keeps the same songs and, as far as the
+rules allow, the same order.
 
 ## How it works
 
@@ -39,14 +41,20 @@ If reordering fails for any reason, the original answer is returned.
    For the Navidrome plugin: Settings > Plugins > AudioMuse-AI > API URL, for
    example `http://audiomuse:8000/plugins/artist_spacing`. Keep the API token.
 
-To go back, restore the original API URL. To change the distance, open the
-plugin's Settings from Manage Plugins (0 turns the reordering off).
+To go back, restore the original API URL. To change the distances, open the
+plugin's Settings from Manage Plugins (0 turns a rule off).
 
 ## Notes
 
-- Artists are compared by the track's `author`, ignoring case and extra
-  spaces. "Band" and "Band feat. Someone" count as different artists.
-- Tracks without an artist are left where they are.
+- Artists are compared by the track's `author`, ignoring case, accents and
+  extra spaces. Collaborations count as their main artist: everything after
+  `&`, `+`, `/`, `,`, `feat.`, `ft.`, `with`, `and`, `x`, `vs`, `con` or `y`
+  is dropped, so "Roxette & Per Gessle" is Roxette.
+- Songs are compared by their bare title: no accents, no case, nothing in
+  brackets and nothing after " - ". "Almost Unreal (Demo)" and
+  "Almost Unreal - Live" are the same song. Different songs that share a bare
+  title are only kept apart, never removed.
+- Tracks without an artist or title are left where they are by that rule.
 - When a list does not have enough different artists to honour the distance,
   the songs that do not fit go last, as far apart as possible.
 - Requires AudioMuse-AI 3.6.4 or newer. Runs on the Flask container only.

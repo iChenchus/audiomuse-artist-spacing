@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TOKEN = "secret-token"
 
 SETTINGS = {}
-SEED_AUTHORS = {"seed-a": "Artist A", "seed-z": "Artist Z"}
+SEED_AUTHORS = {"seed-a": "Artist A", "seed-z": "Artist Z", "seed-moon": "Mike Oldfield"}
+SEED_TITLES = {"seed-moon": "Moonlight Shadow"}
 
 
 def _install_stubs():
@@ -29,7 +30,8 @@ def _install_stubs():
     api.render_page = lambda body, title=None: f"<html><h1>{title}</h1>{body}</html>"
     api.manage_plugins_url = lambda: "/plugins"
     api.get_score_data_by_ids = lambda ids: [
-        {"item_id": i, "author": SEED_AUTHORS[i]} for i in ids if i in SEED_AUTHORS
+        {"item_id": i, "author": SEED_AUTHORS[i], "title": SEED_TITLES.get(i, f"seed {i}")}
+        for i in ids if i in SEED_AUTHORS
     ]
     pkg = types.ModuleType("plugin")
     pkg.api = api
@@ -49,8 +51,14 @@ plugin = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(plugin)
 
 
-def T(item_id, author):
-    return {"item_id": item_id, "title": f"song {item_id}", "author": author, "album": "x", "distance": 0.1}
+def T(item_id, author, title=None):
+    return {"item_id": item_id, "title": title or f"song {item_id}", "author": author, "album": "x", "distance": 0.1}
+
+
+def cv(tracks, gap, seed_artist=None):
+    """Artist-only clash count, as in 0.1."""
+    seed = {"author": seed_artist} if seed_artist else None
+    return plugin.count_violations(tracks, gap, 0, seed)
 
 
 # The shape the user described: seed by Artist A, then three more of Artist A up front.
@@ -59,6 +67,19 @@ CLUMPED = [
     T("5", "Artist C"), T("6", "Artist B"), T("7", "Artist D"), T("8", "Artist E"),
     T("9", "Artist B"), T("10", "Artist F"), T("11", "Artist G"), T("12", "Artist C"),
 ]
+
+
+# What the user got on 2026-12-06: a cover of the seed right after it, and two
+# takes of the same Roxette song (one credited with a guest) side by side.
+MOONLIGHT = [
+    T("m1", "Blackmore's Night", "Moonlight Shadow"),
+    T("m2", "Céline Dion", "Les Derniers Seront Les Premiers"),
+    T("m3", "Roxette", "Almost Unreal (AC Mix)"),
+    T("m4", "Roxette & Per Gessle", "Almost Unreal (Demo February '93)"),
+    T("m5", "Rush", "Second Nature"),
+    T("m6", "REO Speedwagon", "Can't Fight This Feeling"),
+    T("m7", "Heart", "How Deep It Goes"),
+] + [T(f"f{i}", f"Filler {i}") for i in range(14)]
 
 
 @pytest.fixture
@@ -97,6 +118,10 @@ def core():
         seed = dict(T("seed-a", "Artist A"), is_seed=True)
         return jsonify({"results": [seed] + CLUMPED, "count": len(CLUMPED) + 1})
 
+    @app.route("/api/clap/search_by_song", methods=["POST"])
+    def clap_by_song():
+        return jsonify({"results": MOONLIGHT, "count": len(MOONLIGHT)})
+
     @app.route("/api/find_path")
     def find_path():
         return jsonify({"path": CLUMPED})
@@ -123,7 +148,7 @@ def test_already_spaced_list_is_untouched():
 def test_clumped_list_is_spaced_and_complete():
     out = plugin.space_artists(CLUMPED, 3, seed_artist="Artist A")
     assert sorted(t["item_id"] for t in out) == sorted(t["item_id"] for t in CLUMPED)
-    assert plugin.count_violations(out, 3, "Artist A") == 0
+    assert cv(out, 3, "Artist A") == 0
     # the seed artist cannot be among the first three
     assert all(t["author"] != "Artist A" for t in out[:3])
 
@@ -138,13 +163,13 @@ def test_tracks_without_artist_are_kept_and_never_block():
     tracks = [T("1", "A"), T("2", None), T("3", ""), T("4", "A"), T("5", "B"), T("6", "C"), T("7", "D")]
     out = plugin.space_artists(tracks, 3)
     assert len(out) == len(tracks)
-    assert plugin.count_violations(out, 3) == 0
+    assert cv(out, 3) == 0
 
 
 def test_tail_clump_is_slotted_back():
     tracks = [T(str(i), f"Artist {i}") for i in range(12)] + [T("a1", "Z"), T("a2", "Z"), T("a3", "Z")]
     out = plugin.space_artists(tracks, 3)
-    assert plugin.count_violations(out, 3) == 0
+    assert cv(out, 3) == 0
 
 
 def test_impossible_list_keeps_every_track():
@@ -166,7 +191,7 @@ def test_random_lists_shaped_like_the_core_output():
         gap = rng.randint(1, 4)
         out = plugin.space_artists(tracks, gap, seed)
         assert sorted(t["item_id"] for t in out) == sorted(t["item_id"] for t in tracks)
-        assert plugin.count_violations(out, gap, seed) == 0
+        assert cv(out, gap, seed) == 0
 
 
 # ---------------------------------------------------------------- mirroring
@@ -177,7 +202,7 @@ def test_similar_tracks_is_reordered_with_the_seed_artist(core):
     assert resp.status_code == 200
     out = resp.get_json()
     assert sorted(t["item_id"] for t in out) == sorted(t["item_id"] for t in CLUMPED)
-    assert plugin.count_violations(out, 3, "Artist A") == 0
+    assert cv(out, 3, "Artist A") == 0
     assert all(t["author"] != "Artist A" for t in out[:3])
     # the core saw the caller's own query, untouched
     assert core.calls == [("similar_tracks", "item_id=seed-a&n=12&eliminate_duplicates=true")]
@@ -185,7 +210,7 @@ def test_similar_tracks_is_reordered_with_the_seed_artist(core):
 
 def test_unknown_seed_still_spaces_the_list(core):
     out = core.test_client().get(f"{BASE}/api/similar_tracks?item_id=nobody", headers=AUTH).get_json()
-    assert plugin.count_violations(out, 3) == 0
+    assert cv(out, 3) == 0
 
 
 def test_post_endpoint_keeps_its_envelope(core):
@@ -193,7 +218,7 @@ def test_post_endpoint_keeps_its_envelope(core):
     resp = core.test_client().post(f"{BASE}/api/hyperbolic/similar", json=body, headers=AUTH)
     data = resp.get_json()
     assert data["count"] == len(CLUMPED)
-    assert plugin.count_violations(data["results"], 3, "Artist Z") == 0
+    assert cv(data["results"], 3, "Artist Z") == 0
     assert core.calls == [("hyperbolic", body)]
 
 
@@ -201,7 +226,7 @@ def test_seed_row_stays_first(core):
     data = core.test_client().post(f"{BASE}/api/sem_grove/search", json={"item_id": "seed-a"}, headers=AUTH).get_json()
     assert data["results"][0]["is_seed"] is True
     rest = data["results"][1:]
-    assert plugin.count_violations(rest, 3, "Artist A") == 0
+    assert cv(rest, 3, "Artist A") == 0
 
 
 def test_other_endpoints_pass_through_byte_for_byte(core):
@@ -241,3 +266,62 @@ def test_settings_page_saves_the_gap(core):
     assert saved.status_code == 302 and SETTINGS["gap"] == 5
     client.post(f"{BASE}/settings", data={"gap": "999"}, headers=AUTH)
     assert SETTINGS["gap"] == plugin.MAX_GAP
+
+
+# ---------------------------------------------------------------- 0.2 rules
+
+def test_collaborations_count_as_the_main_artist():
+    for name in ("Roxette & Per Gessle", "Roxette feat. Someone", "Roxette, Per Gessle",
+                 "Roxette with Strings", "Roxette x Somebody", "ROXETTE  "):
+        assert plugin.artist_key({"author": name}) == "roxette"
+    assert plugin.artist_key({"author": "AC/DC"}) == "ac/dc"
+    assert plugin.artist_key({"author": "Ana Belén y Víctor Manuel"}) == "ana belen"
+
+
+def test_song_titles_are_matched_bare():
+    same = ["Almost Unreal (AC Mix)", "Almost Unreal (Demo February '93)", "almost unreal",
+            "Almost Unreal - Live", "Almost Unreal [Remastered 2009]", "Almost Unreal feat. X"]
+    assert {plugin.song_key({"title": t}) for t in same} == {"almost unreal"}
+    assert plugin.song_key({"title": "Canción del Pirata"}) == plugin.song_key({"title": "cancion del pirata"})
+    assert plugin.song_key({"title": "(Untitled)"}) is None
+
+
+def test_cover_of_the_seed_waits_ten_songs():
+    seed = {"author": "Mike Oldfield", "title": "Moonlight Shadow"}
+    out = plugin.space_tracks(MOONLIGHT, gap=4, song_gap=10, seed=seed)
+    assert sorted(t["item_id"] for t in out) == sorted(t["item_id"] for t in MOONLIGHT)
+    pos = {t["item_id"]: i for i, t in enumerate(out)}
+    assert pos["m1"] >= 10                      # the cover, 10+ songs after the seed
+    assert abs(pos["m3"] - pos["m4"]) > 10      # both Almost Unreal, 10+ apart
+    assert plugin.count_violations(out, 4, 10, seed) == 0
+
+
+def test_random_lists_with_repeated_songs():
+    rng = random.Random(99)
+    for _ in range(300):
+        tracks = []
+        for i in range(rng.randint(30, 100)):
+            tracks.append(T(str(i), f"Artist {rng.randint(0, 40)}", f"Song {rng.randint(0, 60)}"))
+        seed = {"author": f"Artist {rng.randint(0, 40)}", "title": f"Song {rng.randint(0, 60)}"}
+        gap, song_gap = rng.randint(1, 4), rng.randint(1, 10)
+        before = plugin.count_violations(tracks, gap, song_gap, seed)
+        out = plugin.space_tracks(tracks, gap, song_gap, seed)
+        assert sorted(t["item_id"] for t in out) == sorted(t["item_id"] for t in tracks)
+        assert plugin.count_violations(out, gap, song_gap, seed) <= before
+
+
+def test_endpoint_uses_the_seed_title(core):
+    SETTINGS["gap"] = 4
+    resp = core.test_client().post(f"{BASE}/api/clap/search_by_song", json={"item_id": "seed-moon"}, headers=AUTH)
+    out = resp.get_json()["results"]
+    pos = {t["item_id"]: i for i, t in enumerate(out)}
+    assert pos["m1"] >= 10 and abs(pos["m3"] - pos["m4"]) > 10
+    assert plugin.count_violations(out, 4, 10, {"author": "Mike Oldfield", "title": "Moonlight Shadow"}) == 0
+
+
+def test_song_gap_setting_is_saved(core):
+    client = core.test_client()
+    client.post(f"{BASE}/settings", data={"gap": "4", "song_gap": "12"}, headers=AUTH)
+    assert SETTINGS["gap"] == 4 and SETTINGS["song_gap"] == 12
+    client.post(f"{BASE}/settings", data={"gap": "4", "song_gap": "0"}, headers=AUTH)
+    assert SETTINGS["song_gap"] == 0
